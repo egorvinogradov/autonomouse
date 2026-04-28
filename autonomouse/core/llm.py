@@ -47,7 +47,16 @@ class LLM:
         reraise=True,
     )
     def _create(self, **kwargs: Any) -> Any:
-        return self._client.messages.create(**kwargs)
+        # Newer Claude reasoning models (e.g. claude-opus-4-7) reject `temperature`.
+        # Try once; if the API complains about temperature, retry without it.
+        try:
+            return self._client.messages.create(**kwargs)
+        except Exception as e:  # noqa: BLE001
+            msg = str(e).lower()
+            if "temperature" in msg and "deprecated" in msg and "temperature" in kwargs:
+                kwargs.pop("temperature", None)
+                return self._client.messages.create(**kwargs)
+            raise
 
     def chat(
         self,

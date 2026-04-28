@@ -123,14 +123,23 @@ class Worker:
         report: WorkerReport | None = None
 
         for _ in range(self.cfg.max_tool_iterations):
-            resp = self._client.messages.create(
-                model=self.model,
-                max_tokens=self.cfg.max_tokens_per_call,
-                temperature=0.2,
-                system=self.system,
-                tools=WORKER_TOOLS,
-                messages=messages,
-            )
+            create_kwargs: dict = {
+                "model": self.model,
+                "max_tokens": self.cfg.max_tokens_per_call,
+                "temperature": 0.2,
+                "system": self.system,
+                "tools": WORKER_TOOLS,
+                "messages": messages,
+            }
+            try:
+                resp = self._client.messages.create(**create_kwargs)
+            except Exception as e:  # noqa: BLE001
+                msg = str(e).lower()
+                if "temperature" in msg and "deprecated" in msg:
+                    create_kwargs.pop("temperature", None)
+                    resp = self._client.messages.create(**create_kwargs)
+                else:
+                    raise
             self.llm.usage.add(TokenUsage(resp.usage.input_tokens, resp.usage.output_tokens))
 
             messages.append({"role": "assistant", "content": resp.content})

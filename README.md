@@ -61,6 +61,7 @@ autonomouse run \
 ```
 
 Outputs land in `.autonomouse/runs/<run-id>/`:
+
 - `plan.json` — the Planner's task breakdown
 - `workers/<task-id>/` — per-worker logs, diffs, reports
 - `judge.json` — Judge verdicts per cycle
@@ -79,8 +80,51 @@ Stored in `.autonomouse/store.sqlite`. The Planner queries this store before dec
 
 The store is A2A-compatible (`hello / publish / fetch / report`) so it can later sync with an external GEP hub.
 
+## A2A bus (local)
+
+All inter-agent communication goes over a **local A2A bus** — a FastAPI app served by uvicorn in a daemon thread on localhost. Agents are addressable HTTP services; today they share one process, tomorrow you can run them on separate machines without changing the wire protocol.
+
+### Endpoints
+
+- `POST /a2a/hello`  — GEP handshake, agent registration
+- `POST /a2a/publish` — GEP: store a `Gene` + `Capsule`
+- `POST /a2a/fetch`   — GEP: search Genes (returns top-N ranked by GDI)
+- `POST /a2a/report`  — GEP: record outcome of using a Gene
+- `POST /a2a/inbox/{agent_id}` — generic Envelope delivery
+- `GET  /a2a/agents`  — list registered agents
+- `GET  /a2a/log`     — in-memory envelope log
+- `GET  /healthz`
+
+### Envelope shape (GEP-compatible)
+
+```json
+{
+  "id": "uuid",
+  "type": "task.assign | plan.request | verdict.request | gene.publish | ...",
+  "from": "orchestrator",
+  "to": "worker-task-001",
+  "correlation_id": "uuid",
+  "run_id": "20260427T1845-abc123",
+  "timestamp": "2026-04-27T18:45:01Z",
+  "payload": {}
+}
+```
+
+### Wire diagram per cycle
+
+```
+orchestrator ──plan.request────────▶  planner          (HTTP)
+orchestrator ──task.assign─────────▶  worker-<task-id> (HTTP, parallel ≤4)
+orchestrator ──verdict.request─────▶  judge            (HTTP)
+orchestrator ──reflexion.request──▶   reflexion        (HTTP, on RETRY)
+orchestrator ──curate.request─────▶   curator          (HTTP, on DONE)
+orchestrator ──fetch / publish / report─▶ bus          (GEP endpoints)
+```
+
+The full envelope log of a run is dumped to `runs/<run-id>/envelope_log.json` for debugging and for later GEPA-style prompt optimisation.
+
 ## Status
 
-Phase 1 (this commit): Planner + parallel Workers + Judge + Curator + Reflexion + git worktree isolation + SQLite Gene/Capsule store + CLI.
+Phase 1 (this commit): Planner + parallel Workers + Judge + Curator + Reflexion + git worktree isolation + SQLite Gene/Capsule store + CLI + **local A2A bus** with GEP-shaped endpoints.
 
-Phase 2: A2A hub sync, GEPA prompt optimization over logged events, Telegram notifications.
+Phase 2: external A2A hub sync (e.g. opengep.com), GEPA prompt optimisation over the envelope log, Telegram notifications.

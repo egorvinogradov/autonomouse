@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -79,13 +80,18 @@ class Store:
     def __init__(self, path: Path) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         self.path = path
-        self._conn = sqlite3.connect(str(path))
+        # check_same_thread=False so the bus' FastAPI threadpool can share this
+        # connection; access is serialized via self._lock.
+        self._conn = sqlite3.connect(str(path), check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
-        self._conn.executescript(SCHEMA)
-        self._conn.commit()
+        self._lock = threading.Lock()
+        with self._lock:
+            self._conn.executescript(SCHEMA)
+            self._conn.commit()
 
     def close(self) -> None:
-        self._conn.close()
+        with self._lock:
+            self._conn.close()
 
     def __enter__(self) -> "Store":
         return self
@@ -97,59 +103,62 @@ class Store:
         from datetime import datetime, timezone
 
         now = datetime.now(timezone.utc).isoformat()
-        self._conn.execute(
-            "INSERT OR REPLACE INTO genes (id, intent, title, payload, created_at, quality) "
-            "VALUES (?, ?, ?, ?, ?, ?)",
-            (gene.id, gene.intent, gene.title, gene.model_dump_json(), now, quality),
-        )
-        self._conn.executemany(
-            "INSERT OR IGNORE INTO gene_triggers (gene_id, trigger) VALUES (?, ?)",
-            [(gene.id, t) for t in triggers],
-        )
-        self._conn.commit()
+        with self._lock:
+            self._conn.execute(
+                "INSERT OR REPLACE INTO genes (id, intent, title, payload, created_at, quality) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (gene.id, gene.intent, gene.title, gene.model_dump_json(), now, quality),
+            )
+            self._conn.executemany(
+                "INSERT OR IGNORE INTO gene_triggers (gene_id, trigger) VALUES (?, ?)",
+                [(gene.id, t) for t in triggers],
+            )
+            self._conn.commit()
 
     def save_capsule(self, capsule: Capsule) -> None:
         from datetime import datetime, timezone
 
         now = datetime.now(timezone.utc).isoformat()
-        self._conn.execute(
-            "INSERT OR REPLACE INTO capsules "
-            "(id, gene_id, confidence, blast_radius, env_fingerprint, payload, created_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (
-                capsule.id,
-                capsule.gene_id,
-                capsule.confidence,
-                capsule.blast_radius,
-                capsule.env_fingerprint,
-                capsule.model_dump_json(),
-                now,
-            ),
-        )
-        self._conn.commit()
+        with self._lock:
+            self._conn.execute(
+                "INSERT OR REPLACE INTO capsules "
+                "(id, gene_id, confidence, blast_radius, env_fingerprint, payload, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (
+                    capsule.id,
+                    capsule.gene_id,
+                    capsule.confidence,
+                    capsule.blast_radius,
+                    capsule.env_fingerprint,
+                    capsule.model_dump_json(),
+                    now,
+                ),
+            )
+            self._conn.commit()
 
     def save_event(self, event: EvolutionEvent) -> None:
-        self._conn.execute(
-            "INSERT OR REPLACE INTO evolution_events "
-            "(run_id, started_at, finished_at, goal, repo, final_status, cycles, "
-            " tokens_in, tokens_out, gene_id, capsule_id, payload) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (
-                event.run_id,
-                event.started_at,
-                event.finished_at,
-                event.goal,
-                event.repo,
-                event.final_status,
-                event.cycles,
-                event.tokens_in,
-                event.tokens_out,
-                event.gene_id,
-                event.capsule_id,
-                event.model_dump_json(),
-            ),
-        )
-        self._conn.commit()
+        with self._lock:
+            self._conn.execute(
+                "INSERT OR REPLACE INTO evolution_events "
+                "(run_id, started_at, finished_at, goal, repo, final_status, cycles, "
+                " tokens_in, tokens_out, gene_id, capsule_id, payload) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    event.run_id,
+                    event.started_at,
+                    event.finished_at,
+                    event.goal,
+                    event.repo,
+                    event.final_status,
+                    event.cycles,
+                    event.tokens_in,
+                    event.tokens_out,
+                    event.gene_id,
+                    event.capsule_id,
+                    event.model_dump_json(),
+                ),
+            )
+            self._conn.commit()
 
     def search_genes(
         self, query: str, *, limit: int = 5, weights: GDIWeights | None = None
@@ -161,18 +170,19 @@ class Store:
         """
         weights = weights or GDIWeights()
         like = f"%{query.lower()}%"
-        rows = self._conn.execute(
-            """
-            SELECT g.*,
-                   (SELECT GROUP_CONCAT(trigger, '|') FROM gene_triggers t WHERE t.gene_id = g.id) AS triggers
-            FROM genes g
-            WHERE LOWER(g.title) LIKE ?
-               OR LOWER(g.intent) LIKE ?
-               OR EXISTS (SELECT 1 FROM gene_triggers t
-                          WHERE t.gene_id = g.id AND LOWER(t.trigger) LIKE ?)
-            """,
-            (like, like, like),
-        ).fetchall()
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT g.*,
+                       (SELECT GROUP_CONCAT(trigger, '|') FROM gene_triggers t WHERE t.gene_id = g.id) AS triggers
+                FROM genes g
+                WHERE LOWER(g.title) LIKE ?
+                   OR LOWER(g.intent) LIKE ?
+                   OR EXISTS (SELECT 1 FROM gene_triggers t
+                              WHERE t.gene_id = g.id AND LOWER(t.trigger) LIKE ?)
+                """,
+                (like, like, like),
+            ).fetchall()
 
         results: list[tuple[float, dict]] = []
         for r in rows:
@@ -205,11 +215,12 @@ class Store:
     def mark_gene_used(self, gene_id: str) -> None:
         from datetime import datetime, timezone
 
-        self._conn.execute(
-            "UPDATE genes SET usage_count = usage_count + 1, last_used_at = ? WHERE id = ?",
-            (datetime.now(timezone.utc).isoformat(), gene_id),
-        )
-        self._conn.commit()
+        with self._lock:
+            self._conn.execute(
+                "UPDATE genes SET usage_count = usage_count + 1, last_used_at = ? WHERE id = ?",
+                (datetime.now(timezone.utc).isoformat(), gene_id),
+            )
+            self._conn.commit()
 
     @staticmethod
     def _recency(iso_ts: str | None) -> float:

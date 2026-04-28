@@ -1,0 +1,13 @@
+---
+description: Update CHANGELOG.md for substantial project changes
+globs:
+alwaysApply: true
+---
+
+Before finalizing any substantial change to this project (new feature, new analysis, structural change, data update, significant refactor), append a dated entry to `CHANGELOG.md` in the root directory.
+
+Entry format:
+## YYYY-MM-DD — brief title
+- What changed and why (one line per item)
+
+Exempt: typo fixes, whitespace/formatting, comment-only edits.
